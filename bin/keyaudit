@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# keyaudit - audit shell profiles for exported secret-like variables.
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+# shellcheck source=../lib/scan.sh
+. "$ROOT_DIR/lib/scan.sh"
+# shellcheck source=../lib/report.sh
+. "$ROOT_DIR/lib/report.sh"
+
+FORMAT=text
+FORMAT_SET=0
+THRESHOLD=low
+THRESHOLD_SET=0
+CONFIG="$ROOT_DIR/keyaudit.toml"
+PROFILES=()
+FINDINGS_FILE=""
+
+usage() {
+  cat <<'USAGE'
+keyaudit - audit shell profiles for secret-like exports
+
+Usage:
+  keyaudit [options]
+
+Options:
+  -p, --profile PATH   Profile to audit; repeat the flag for several files
+      --format FORMAT  text or json (default: text)
+  -s, --severity LEVEL Minimum severity to report: low, medium, high
+  -c, --config PATH    Config file with defaults (default: keyaudit.toml)
+  -h, --help           Show this help and exit
+
+Exit codes:
+  0  no findings at or above the threshold
+  1  at least one finding at or above the threshold
+  2  usage or input error
+USAGE
+}
+
+die() {
+  printf 'keyaudit: %s\n' "$1" >&2
+  exit 2
+}
+
+load_config() {
+  local cfg=$1
+  local line key value
+  [ -f "$cfg" ] || return 0
+  while IFS= read -r line; do
+    case $line in
+      ''|\#*) continue ;;
+    esac
+    key=${line%%=*}
+    value=${line#*=}
+    key=$(printf '%s' "$key" | tr -d '[:space:]')
+    value=$(printf '%s' "$value" | tr -d '"' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case $key in
+      threshold)
+        if [ "$THRESHOLD_SET" -eq 0 ] && [ -n "$value" ]; then
+          THRESHOLD=$value
+        fi
+        ;;
+      format)
+        if [ "$FORMAT_SET" -eq 0 ] && [ -n "$value" ]; then
+          FORMAT=$value
+        fi
+        ;;
+    esac
+  done < "$cfg"
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -p|--profile)
+        [ "$#" -ge 2 ] || die "$1 needs a path"
+        PROFILES+=("$2")
+        shift 2
+        ;;
+      --profile=*)
+        PROFILES+=("${1#*=}")
+        shift
+        ;;
+      --format)
+        [ "$#" -ge 2 ] || die "--format needs a value"
+        FORMAT=$2
+        FORMAT_SET=1
+        shift 2
+        ;;
+      --format=*)
+        FORMAT=${1#*=}
+        FORMAT_SET=1
+        shift
+        ;;
+      -s|--severity)
+        [ "$#" -ge 2 ] || die "$1 needs a level"
+        THRESHOLD=$2
+        THRESHOLD_SET=1
+        shift 2
+        ;;
+      --severity=*)
+        THRESHOLD=${1#*=}
+        THRESHOLD_SET=1
+        shift
+        ;;
+      -c|--config)
+        [ "$#" -ge 2 ] || die "$1 needs a path"
+        CONFIG=$2
+        shift 2
+        ;;
+      --config=*)
+        CONFIG=${1#*=}
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1"
+        ;;
+    esac
+  done
+}
+
+resolve_profiles() {
+  if [ "${#PROFILES[@]}" -gt 0 ]; then
+    return 0
+  fi
+  local home=${HOME:-$PWD}
+  local candidate
+  for candidate in "$home/.bashrc" "$home/.bash_profile" "$home/.profile"; do
+    if [ -f "$candidate" ]; then
+      PROFILES+=("$candidate")
+    fi
+  done
+}
+
+main() {
+  parse_args "$@"
+  load_config "$CONFIG"
+  case $FORMAT in
+    text|json) ;;
+    *) die "unsupported format: $FORMAT" ;;
+  esac
+  case $THRESHOLD in
+    low|medium|high) ;;
+    *) die "unsupported severity: $THRESHOLD" ;;
+  esac
+  resolve_profiles
+  [ "${#PROFILES[@]}" -gt 0 ] || die "no profiles to audit"
+  FINDINGS_FILE=$(mktemp) || die "cannot create a temporary file"
+  trap 'if [ -n "${FINDINGS_FILE:-}" ]; then rm -f "$FINDINGS_FILE"; fi' EXIT
+  local file
+  for file in "${PROFILES[@]}"; do
+    [ -f "$file" ] || die "profile not found: $file"
+    keyaudit_scan_file "$file" >> "$FINDINGS_FILE"
+  done
+  report_render "$FORMAT" "$THRESHOLD" "$FINDINGS_FILE"
+  local count
+  count=$(report_count "$THRESHOLD" "$FINDINGS_FILE")
+  if [ "$count" -eq 0 ]; then
+    exit 0
+  fi
+  exit 1
+}
+
+main "$@"
